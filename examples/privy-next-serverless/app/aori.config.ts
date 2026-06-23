@@ -35,19 +35,36 @@ export const USDM_MEGAETH  = '0xFAfDdbb3FC7688494971a79cc65DCa3EF82079E7' as con
 export const DST_CHAIN_ID  = 4326;
 export const USDM_DECIMALS = 18;
 
+// ── Server-side RPC proxy ────────────────────────────────────────────────────
+//
+// Point the SDK's read-side RPC (ERC20 allowance reads + receipt waits) at our
+// own `/api/rpc/{chainId}` Route Handler so private RPC URLs never reach the
+// browser. The handler reads each chain's URL from a server-only env var (see
+// `app/api/rpc/[chain]/route.ts`).
+//
+// `@aori/aori-ts`'s SDK base URL must be absolute, but `rpcOverrides` are used
+// by viem's `http()` transport which also wants an absolute URL in the browser
+// — so we prefix with the page origin at runtime. (Evaluated client-side; this
+// module is only imported from the 'use client' page.)
+
+const ORIGIN = typeof window !== 'undefined' ? window.location.origin : '';
+const rpcOverrides: Record<number, string> = Object.fromEntries(
+  [1, 10, 56, 143, DST_CHAIN_ID, 8453, 42161].map((id) => [id, `${ORIGIN}/api/rpc/${id}`]),
+);
+
 // ── Bridge SDK config ────────────────────────────────────────────────────────
 //
-// We point `vtApiBaseUrl` at our own Next.js Route Handler at /api/vt. That
-// handler (see `app/api/vt/[...path]/route.ts`) injects the real LayerZero
-// VT key from a server-only `VT_API_KEY` env var, so the key never reaches
-// the browser. When `vtApiBaseUrl` is set, the SDK deliberately stops
-// sending `apiKey` from the client — see `SdkEnvironment.getVtHeaders`.
+// We point `aoriApiBaseUrl` at our own Next.js Route Handler at /api/aori. That
+// handler (see `app/api/aori/[...path]/route.ts`) injects the real Aori API key
+// from a server-only `AORI_API_KEY` env var, so the key never reaches the
+// browser. When `aoriApiBaseUrl` is set, the SDK deliberately stops sending
+// `apiKey` from the client — see `SdkEnvironment.getAoriHeaders`.
 
 export const usdmBridgeConfig: UsdmBridgeConfig = {
-  vtApiBaseUrl: '/api/vt',
+  aoriApiBaseUrl: '/api/aori',
+  rpcOverrides,
   tokens: {
     supportedInputTokens:  INPUT_TOKENS.map((t) => ({ chainId: t.chainId, address: t.address })),
     supportedOutputTokens: [{ chainId: DST_CHAIN_ID, address: USDM_MEGAETH }],
   },
-  settings: { defaultSlippage: 0.01 },
 };

@@ -6,8 +6,8 @@ import {
   UsdmBridgeSdk,
   type BridgeResult,
   type ExecutionStep,
-  type VtOrderStatus,
-  type VtQuote,
+  type OrderStatusResult,
+  type QuoteResponse,
 } from '@aori/usdm-bridge-sdk';
 import {
   usdmBridgeConfig,
@@ -40,10 +40,10 @@ const VIEM_CHAINS_BY_ID: Record<number, Chain> = {
 type Stage =
   | { kind: 'input' }
   | { kind: 'quoting' }
-  | { kind: 'confirm'; quote: VtQuote }
-  | { kind: 'executing'; quote: VtQuote; step: string }
-  | { kind: 'polling'; quoteId: string; status: VtOrderStatus | null }
-  | { kind: 'done'; quoteId: string; finalStatus: VtOrderStatus }
+  | { kind: 'confirm'; quote: QuoteResponse }
+  | { kind: 'executing'; quote: QuoteResponse; step: string }
+  | { kind: 'polling'; orderHash: string; status: OrderStatusResult | null }
+  | { kind: 'done'; orderHash: string; finalStatus: OrderStatusResult }
   | { kind: 'error'; message: string; prev: Stage };
 
 /**
@@ -142,7 +142,7 @@ export default function App() {
     }
   }
 
-  async function handleExecute(quote: VtQuote) {
+  async function handleExecute(quote: QuoteResponse) {
     if (!walletClient || !account) return;
     setStage({ kind: 'executing', quote, step: 'Starting...' });
     try {
@@ -166,7 +166,7 @@ export default function App() {
           setStage((prev) =>
             prev.kind === 'polling'
               ? { ...prev, status }
-              : { kind: 'polling', quoteId: quote.id, status },
+              : { kind: 'polling', orderHash: quote.orderHash, status },
           ),
 
         onSuccess: async (result: BridgeResult) => {
@@ -187,14 +187,14 @@ export default function App() {
           // Replace this with whatever your app actually needs to do.
           // ▲ ─────────────────────────────────────────────────────────── ▲
 
-          const dstAmount = formatUnits(BigInt(result.quote.dstAmount), USDM_DECIMALS);
+          const dstAmount = formatUnits(BigInt(result.quote.outputAmount), USDM_DECIMALS);
           const trace: SuccessHookTrace = {
             firedAt: new Date(),
             endpoint: 'POST /api/credit-balance',
             payload: {
               userId: account,
               amountUsdm: dstAmount,
-              quoteId: result.quoteId,
+              orderHash: result.orderHash,
               dstTxHash: result.dstTxHash,
             },
             mockResponse: { ok: true, creditedUserId: account },
@@ -205,7 +205,7 @@ export default function App() {
           console.log('[example onSuccess] would call', trace.endpoint, trace.payload);
           setSuccessHook(trace);
 
-          setStage({ kind: 'done', quoteId: result.quoteId, finalStatus: result.status });
+          setStage({ kind: 'done', orderHash: result.orderHash, finalStatus: result.status });
         },
 
         onFailure: (result: BridgeResult) => {
@@ -325,12 +325,13 @@ export default function App() {
       {/* Confirm stage */}
       {stage.kind === 'confirm' && (() => {
         const q = stage.quote;
-        const dst = formatUnits(BigInt(q.dstAmount), USDM_DECIMALS);
-        const src = formatUnits(BigInt(q.srcAmount), q.srcToken?.decimals ?? selectedInput.decimals);
-        const srcSymbol = q.srcToken?.symbol ?? selectedInput.symbol;
+        const dst = formatUnits(BigInt(q.outputAmount), USDM_DECIMALS);
+        const src = formatUnits(BigInt(q.inputAmount), selectedInput.decimals);
+        const srcSymbol = selectedInput.symbol;
         // "USDC · Base" → ["USDC", "Base"] → "Base"
         const srcChainLabel = selectedInput.label.split('·').slice(1).join('·').trim() || '';
         const isCustomRecipient = recipient.toLowerCase() !== account?.toLowerCase();
+        const estSeconds = q.estimatedTime;
         return (
           <div className="card">
             <div className="preview">
@@ -352,18 +353,12 @@ export default function App() {
                   <span className="pv" style={{fontSize:'0.7rem',color:'#737373'}}>{shortAddr(recipient)}</span>
                 </div>
               )}
-              {q.feeUsd && (
-                <div className="preview-row">
-                  <span className="pk">Fee</span>
-                  <span className="pv">${q.feeUsd}</span>
-                </div>
-              )}
-              {q.duration?.estimated && (
+              {estSeconds ? (
                 <div className="preview-row">
                   <span className="pk">Est. time</span>
-                  <span className="pv">{q.duration.estimated}</span>
+                  <span className="pv">~{estSeconds}s</span>
                 </div>
-              )}
+              ) : null}
             </div>
             <hr className="divider" />
             <div className="confirm-row">
@@ -406,6 +401,7 @@ export default function App() {
       {stage.kind === 'done' && (() => {
         const s = stage.finalStatus;
         const succeeded = ['SUCCEEDED', 'COMPLETED'].includes(s.status.toUpperCase());
+        const explorerUrl = s.txUrl ?? `https://aoriscan.io/order/${stage.orderHash}`;
         return (
           <div className="card">
             <div className="status-card">
@@ -414,23 +410,15 @@ export default function App() {
                   {succeeded ? 'Bridged' : s.status}
                 </span>
               </div>
-              {s.srcTxHash && (
-                <div className="preview-row">
-                  <span className="pk">Source tx</span>
-                  <span className="pv" style={{fontSize:'0.68rem',color:'#525252'}}>{shortAddr(s.srcTxHash)}</span>
-                </div>
-              )}
-              {s.dstTxHash && (
+              {s.txHash && (
                 <div className="preview-row">
                   <span className="pk">Dest tx</span>
-                  <span className="pv" style={{fontSize:'0.68rem',color:'#525252'}}>{shortAddr(s.dstTxHash)}</span>
+                  <span className="pv" style={{fontSize:'0.68rem',color:'#525252'}}>{shortAddr(s.txHash)}</span>
                 </div>
               )}
-              {s.explorerUrl && (
-                <a className="tx-link" href={s.explorerUrl} target="_blank" rel="noreferrer">
-                  View on explorer ↗
-                </a>
-              )}
+              <a className="tx-link" href={explorerUrl} target="_blank" rel="noreferrer">
+                View on explorer ↗
+              </a>
             </div>
 
             {successHook && <SuccessHookCallout trace={successHook} />}

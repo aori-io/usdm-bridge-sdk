@@ -2,103 +2,40 @@ import {
   type Address,
   type Hash,
   type WalletClient,
-  decodeFunctionData,
   encodeFunctionData,
   erc20Abi,
   maxUint256,
 } from 'viem';
 import { sendTransaction, signTypedData } from 'viem/actions';
+import type { QuoteResponse } from '@aori/aori-ts';
 import type { SdkEnvironment } from '../api/environment';
-import { keyToChainId } from '../chains/chainKeys';
-import { QuoteStaleError, isUserRejectionError } from '../errors';
-import { submitSignature } from '../api/submit';
-import type { VtQuote, VtUserStep } from '../types/vt';
+import { submitSwap } from '../api/submit';
+import { ChainSwitchError, QuoteStaleError, isUserRejectionError } from '../errors';
+import { ChainSwitch } from './chainSwitch';
 import { getPublicClient } from './publicClients';
 import { type SwapWalletClient } from './walletClient';
 
-function resolveStepChainId(step: VtUserStep, fallbackKey?: string): number | undefined {
-  const encodedChainId = step.transaction?.encoded?.chainId;
-  if (encodedChainId) return encodedChainId;
-  const key = step.chainKey || fallbackKey;
-  return key ? keyToChainId(key) : undefined;
-}
-
 /**
- * Send a generic VT TRANSACTION step (typically the native deposit) using
- * viem's `sendTransaction`. Does NOT wait for the receipt — the caller decides
- * when to poll.
- */
-export async function sendTransactionStep(params: {
-  step: VtUserStep;
-  walletClient: SwapWalletClient;
-  userAddress: string;
-  fallbackChainKey?: string;
-}): Promise<Hash> {
-  const { step, walletClient, userAddress, fallbackChainKey } = params;
-
-  const encoded = step.transaction?.encoded;
-  const to = encoded?.to ?? step.to;
-  const data = encoded?.data ?? step.data;
-  const value = encoded?.value ?? step.value;
-
-  if (!to) throw new Error('Transaction step missing "to" address');
-
-  const chainId = resolveStepChainId(step, fallbackChainKey);
-  if (!chainId) {
-    throw new Error(`Unknown chain for transaction step: ${step.chainKey ?? fallbackChainKey ?? 'unknown'}`);
-  }
-
-  return sendTransaction(walletClient as WalletClient, {
-    account: userAddress as Address,
-    chain: walletClient.chain ?? null,
-    to: to as Address,
-    data: (data || '0x') as `0x${string}`,
-    value: BigInt(value || '0'),
-  });
-}
-
-/**
- * Intercepts VT API approve steps. Detects approval from calldata, checks
- * current allowance, resets-to-0 for USDT-style tokens that require it, and
- * approves `maxUint256` so future trades never re-prompt.
+ * Ensures `ownerAddress` has at least `amount` allowance of `tokenAddress` for
+ * `spenderAddress` (the Aori settlement contract for the chain). Reads the
+ * current allowance on-chain; for USDT-style tokens that require it, resets to
+ * 0 first; then approves `maxUint256` so future trades never re-prompt. Waits
+ * for each tx receipt.
  *
- * Returns:
- *  - `true` when the step was an approve call (approval was either skipped
- *    because allowance was already sufficient, or sent and confirmed).
- *  - `false` when the step is not an approve call and should be executed by
- *    `sendTransactionStep` instead.
+ * Returns `true` when an approval tx was sent, `false` when the existing
+ * allowance was already sufficient.
  */
-export async function handleApprovalStep(params: {
-  step: VtUserStep;
+export async function ensureAllowance(params: {
   walletClient: SwapWalletClient;
   ownerAddress: string;
-  quote: VtQuote;
+  tokenAddress: string;
+  spenderAddress: string;
+  chainId: number;
+  amount: bigint;
   env: SdkEnvironment;
   onTxHash?: (hash: Hash, kind: 'approval-reset' | 'approval') => void;
 }): Promise<boolean> {
-  const { step, walletClient, ownerAddress, quote, env, onTxHash } = params;
-
-  const encoded = step.transaction?.encoded;
-  const tokenAddress = encoded?.to ?? step.to;
-  const calldata = encoded?.data ?? step.data;
-  if (!tokenAddress || !calldata) return false;
-
-  let spender: Address;
-  let requestedAmount: bigint;
-  try {
-    const { functionName, args } = decodeFunctionData({
-      abi: erc20Abi,
-      data: calldata as `0x${string}`,
-    });
-    if (functionName !== 'approve' || !args || args.length < 2) return false;
-    spender = args[0] as Address;
-    requestedAmount = args[1] as bigint;
-  } catch {
-    return false;
-  }
-
-  const chainId = resolveStepChainId(step, quote.srcChainKey);
-  if (!chainId) return false;
+  const { walletClient, ownerAddress, tokenAddress, spenderAddress, chainId, amount, env, onTxHash } = params;
 
   const publicClient = getPublicClient(env, chainId);
 
@@ -106,10 +43,10 @@ export async function handleApprovalStep(params: {
     address: tokenAddress as Address,
     abi: erc20Abi,
     functionName: 'allowance',
-    args: [ownerAddress as Address, spender],
+    args: [ownerAddress as Address, spenderAddress as Address],
   })) as bigint;
 
-  if (currentAllowance >= requestedAmount) return true;
+  if (currentAllowance >= amount) return false;
 
   const baseTx = {
     account: ownerAddress as Address,
@@ -122,12 +59,9 @@ export async function handleApprovalStep(params: {
     const resetData = encodeFunctionData({
       abi: erc20Abi,
       functionName: 'approve',
-      args: [spender, 0n],
+      args: [spenderAddress as Address, 0n],
     });
-    const resetHash = await sendTransaction(walletClient as WalletClient, {
-      ...baseTx,
-      data: resetData,
-    });
+    const resetHash = await sendTransaction(walletClient as WalletClient, { ...baseTx, data: resetData });
     onTxHash?.(resetHash, 'approval-reset');
     await publicClient.waitForTransactionReceipt({ hash: resetHash });
   }
@@ -135,12 +69,9 @@ export async function handleApprovalStep(params: {
   const approveData = encodeFunctionData({
     abi: erc20Abi,
     functionName: 'approve',
-    args: [spender, maxUint256],
+    args: [spenderAddress as Address, maxUint256],
   });
-  const approveHash = await sendTransaction(walletClient as WalletClient, {
-    ...baseTx,
-    data: approveData,
-  });
+  const approveHash = await sendTransaction(walletClient as WalletClient, { ...baseTx, data: approveData });
   onTxHash?.(approveHash, 'approval');
   await publicClient.waitForTransactionReceipt({ hash: approveHash });
 
@@ -148,64 +79,67 @@ export async function handleApprovalStep(params: {
 }
 
 export interface SignAndSubmitParams {
-  quote: VtQuote;
-  signatureStep: VtUserStep;
+  quote: QuoteResponse;
   userAddress: string;
   walletClient: SwapWalletClient;
   env: SdkEnvironment;
-  /** Called immediately before POSTing the signature to the relayer. Throw to abort. */
+  /** Called immediately before POSTing to /swap. Throw/return false to abort. */
   validateBeforeSubmit?: () => { canSubmit: boolean; reason?: string };
 }
 
 /**
- * Signs the EIP-712 typed-data step from the quote and POSTs the resulting
- * signature to `/submit-signature`. Caller is responsible for ensuring the
- * wallet is on the correct chain (via `ChainSwitch`).
+ * Signs the order's EIP-712 typed data (built by the aori-ts client from the
+ * cached /domain + /chains info) and POSTs the signature to `/swap`. Switches
+ * the wallet to the typed-data chain before signing.
  */
 export async function signAndSubmit(
   params: SignAndSubmitParams,
-): Promise<{ quoteId: string; signature: string }> {
-  const { quote, signatureStep, userAddress, walletClient, env, validateBeforeSubmit } = params;
+): Promise<{ orderHash: string; signature: string }> {
+  const { quote, userAddress, walletClient, env, validateBeforeSubmit } = params;
 
   if (!walletClient) throw new Error('Wallet client not available');
-  if (signatureStep.type !== 'SIGNATURE' || !signatureStep.signature?.typedData) {
-    throw new Error('Invalid signature step');
-  }
+  if (!quote.orderHash) throw new Error('Quote response missing order hash');
 
   try {
-    const typed = signatureStep.signature.typedData;
+    const aori = await env.getAoriClient();
 
-    const normalizedMessage: Record<string, unknown> = { ...typed.message };
-    for (const key of ['inputAmount', 'outputAmount', 'startTime', 'endTime'] as const) {
-      const v = normalizedMessage[key];
-      if (v != null) normalizedMessage[key] = BigInt(v as string | number);
-    }
+    // viem-backed TypedDataSigner: switch chain (if the domain demands it) then sign.
+    const signer = {
+      signTypedData: async (signParams: any): Promise<string> => {
+        if (signParams?.domain?.chainId != null) {
+          await ChainSwitch(walletClient, Number(signParams.domain.chainId));
+        }
+        return signTypedData(walletClient as WalletClient, {
+          account: userAddress as Address,
+          domain: signParams.domain,
+          types: signParams.types,
+          primaryType: signParams.primaryType,
+          message: signParams.message,
+        });
+      },
+    };
 
-    const signature = await signTypedData(walletClient as WalletClient, {
-      account: userAddress as Address,
-      domain: typed.domain as any,
-      types: typed.types as any,
-      primaryType: typed.primaryType,
-      message: normalizedMessage,
-    });
+    const { orderHash, signature } = await aori.signReadableOrder(quote, signer, userAddress);
 
     if (validateBeforeSubmit) {
       const validation = validateBeforeSubmit();
-      if (!validation.canSubmit) {
-        throw new QuoteStaleError(validation.reason);
-      }
+      if (!validation.canSubmit) throw new QuoteStaleError(validation.reason);
     }
 
-    await submitSignature({ quoteId: quote.id, signatures: [signature] }, env);
-    return { quoteId: quote.id, signature };
+    await submitSwap({ orderHash, signature }, env);
+    return { orderHash, signature };
   } catch (error) {
     if (error instanceof QuoteStaleError) throw error;
+    // A ChainSwitchError already carries a precise, user-actionable message
+    // (user rejected the switch, wallet on the wrong network, etc.) — surface
+    // it as-is rather than masking it.
+    if (error instanceof ChainSwitchError) throw error;
     if (isUserRejectionError(error)) {
       throw new Error('User rejected the signing request');
     }
-    if (error instanceof Error && error.message.includes('chain')) {
-      throw new Error('Chain switching failed. Please manually switch to the correct network.');
-    }
+    // Surface the real signing/submit error. The previous
+    // `message.includes('chain')` heuristic mislabeled unrelated errors (e.g.
+    // MetaMask's "chainId must match the active chain") as a switch failure.
     throw error;
   }
 }

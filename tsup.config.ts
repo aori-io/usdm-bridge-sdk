@@ -11,5 +11,5 @@ export default defineConfig({
   sourcemap: false,
   minify: false,
   splitting: true,
-  external: ['viem', 'ethers'],
+  external: ['viem', 'ethers', '@aori/aori-ts'],
 });

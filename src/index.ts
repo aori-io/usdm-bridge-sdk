@@ -17,23 +17,25 @@ export {
 } from './errors';
 
 // ===========================
-// VT API types (mirrors LayerZero VT response shapes)
+// Aori API types (re-exported from @aori/aori-ts)
 // ===========================
 export type {
-  VtEncodedTransaction,
-  VtOrderStatus,
-  VtQuote,
-  VtQuotesResponse,
-  VtRouteStep,
-  VtTokenInfo,
-  VtTypedData,
-  VtUserStep,
-} from './types/vt';
+  QuoteRequest,
+  QuoteResponse,
+  ERC20QuoteResponse,
+  NativeQuoteResponse,
+  SwapRequest,
+  SwapResponse,
+  OrderStatus,
+  OrderDetails,
+  ChainInfo,
+  DomainInfo,
+} from './types/aori';
 
 // ===========================
 // Environment
 // ===========================
-export { DEFAULT_VT_API_URL, SdkEnvironment } from './api/environment';
+export { DEFAULT_AORI_API_URL, SdkEnvironment } from './api/environment';
 export type { SdkEnvironmentInit } from './api/environment';
 
 // ===========================
@@ -42,8 +44,8 @@ export type { SdkEnvironmentInit } from './api/environment';
 export { requestQuote } from './api/quotes';
 export type { RequestQuoteParams, RequestQuoteContext } from './api/quotes';
 
-export { submitSignature } from './api/submit';
-export type { SubmitSignatureParams } from './api/submit';
+export { submitSwap } from './api/submit';
+export type { SubmitSwapParams } from './api/submit';
 
 export {
   isFailureStatus,
@@ -51,15 +53,14 @@ export {
   isTerminalStatus,
   pollOrderStatus,
 } from './api/status';
-export type { PollOrderStatusOptions } from './api/status';
+export type { OrderStatusResult, PollOrderStatusOptions } from './api/status';
 
 // ===========================
 // Swap primitives
 // ===========================
 export { ChainSwitch } from './swap/chainSwitch';
 export {
-  handleApprovalStep,
-  sendTransactionStep,
+  ensureAllowance,
   signAndSubmit,
 } from './swap/steps';
 export type { SignAndSubmitParams } from './swap/steps';

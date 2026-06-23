@@ -1,7 +1,12 @@
 import type { Hash } from 'viem';
+import type { QuoteResponse } from '@aori/aori-ts';
 import type { SdkEnvironment } from '../api/environment';
-import { type PollOrderStatusOptions, isSuccessStatus, pollOrderStatus } from '../api/status';
-import type { VtOrderStatus, VtQuote } from '../types/vt';
+import {
+  type OrderStatusResult,
+  type PollOrderStatusOptions,
+  isSuccessStatus,
+  pollOrderStatus,
+} from '../api/status';
 import { type ExecuteSwapParams, type ExecutionStep, executeSwap } from './execute';
 import type { SwapWalletClient } from './walletClient';
 
@@ -11,24 +16,24 @@ import type { SwapWalletClient } from './walletClient';
  * effects (e.g. crediting a user account in the embedding application).
  */
 export interface BridgeResult {
-  quote: VtQuote;
-  quoteId: string;
+  quote: QuoteResponse;
+  orderHash: string;
   txHashes: Hash[];
   signature?: string;
   /** Final terminal status from `pollStatus`. */
-  status: VtOrderStatus;
+  status: OrderStatusResult;
   /** Semantic outcome derived from `status.status`. */
   outcome: 'success' | 'failure';
-  /** Convenience accessors copied off `status`. */
-  srcTxHash?: string;
+  /** Destination-chain settlement tx hash, when the status reports one. */
   dstTxHash?: string;
-  explorerUrl?: string;
+  /** Aori explorer URL for the order. */
+  explorerUrl: string;
   isNativeDeposit: boolean;
   depositChainBlockTimeMs: number;
 }
 
 export interface BridgeParams {
-  quote: VtQuote;
+  quote: QuoteResponse;
   walletClient: SwapWalletClient;
   /** Defaults to `walletClient.account.address`. */
   userAddress?: string;
@@ -38,25 +43,25 @@ export interface BridgeParams {
   /** Fired on every TRANSACTION hash (approvals + deposit). */
   onTxHash?: ExecuteSwapParams['onTxHash'];
   /** Forwarded to `pollStatus`. Fired whenever the order status string changes. */
-  onStatusChange?: (status: VtOrderStatus) => void;
+  onStatusChange?: (status: OrderStatusResult) => void;
 
-  /** Fired once when the order settles successfully (`SUCCEEDED` / `COMPLETED`). Awaited. */
+  /** Fired once when the order settles successfully (`COMPLETED`/`SUCCEEDED`). Awaited. */
   onSuccess?: (result: BridgeResult) => void | Promise<void>;
-  /** Fired once when the order ends unsuccessfully (`FAILED` / `CANCELLED`). Awaited. */
+  /** Fired once when the order ends unsuccessfully (`FAILED`/`CANCELLED`). Awaited. */
   onFailure?: (result: BridgeResult) => void | Promise<void>;
   /** Fired once on any terminal state, after `onSuccess`/`onFailure`. Awaited. */
   onSettled?: (result: BridgeResult) => void | Promise<void>;
 
-  /** Optional staleness check called before submitting the signature. */
+  /** Optional staleness check called before submitting (ERC20). */
   validateBeforeSubmit?: ExecuteSwapParams['validateBeforeSubmit'];
-  /** When true, skips the implicit chain switch before each TRANSACTION step. */
+  /** When true, skips the implicit chain switch to the input chain. */
   skipChainSwitch?: boolean;
   abortSignal?: AbortSignal;
 
   /**
-   * Override the default deposit-chain settle delay. The widget waits
-   * `2 * depositChainBlockTimeMs` between the deposit tx and the first
-   * `pollStatus` call when `isNativeDeposit` is true. Set to `0` to disable.
+   * Override the default deposit-chain settle delay. Defaults to
+   * `2 * depositChainBlockTimeMs` between a native deposit and the first
+   * `pollStatus` call. Set to `0` to disable.
    */
   depositSettleDelayMs?: number;
 
@@ -65,9 +70,7 @@ export interface BridgeParams {
 }
 
 /**
- * Sleep that resolves early if the provided AbortSignal fires. Throws
- * `AbortError` in that case so callers see the same shape as `executeSwap`'s
- * abort handling.
+ * Sleep that resolves early if the provided AbortSignal fires.
  */
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -139,11 +142,8 @@ export async function bridge(
     await abortableSleep(settleDelay, abortSignal);
   }
 
-  const lastTxHash = executeResult.txHashes[executeResult.txHashes.length - 1];
-
-  const status = await pollOrderStatus(executeResult.quoteId, env, {
+  const status = await pollOrderStatus(executeResult.orderHash, env, {
     ...(pollOptions ?? {}),
-    ...(lastTxHash ? { txHash: lastTxHash } : {}),
     ...(abortSignal ? { signal: abortSignal } : {}),
     ...(onStatusChange ? { onStatusChange } : {}),
   });
@@ -152,14 +152,13 @@ export async function bridge(
 
   const result: BridgeResult = {
     quote,
-    quoteId: executeResult.quoteId,
+    orderHash: executeResult.orderHash,
     txHashes: executeResult.txHashes,
     ...(executeResult.signature ? { signature: executeResult.signature } : {}),
     status,
     outcome,
-    ...(status.srcTxHash ? { srcTxHash: status.srcTxHash } : {}),
-    ...(status.dstTxHash ? { dstTxHash: status.dstTxHash } : {}),
-    ...(status.explorerUrl ? { explorerUrl: status.explorerUrl } : {}),
+    ...(status.txHash ? { dstTxHash: status.txHash } : {}),
+    explorerUrl: `https://aoriscan.io/order/${executeResult.orderHash}`,
     isNativeDeposit: executeResult.isNativeDeposit,
     depositChainBlockTimeMs: executeResult.depositChainBlockTimeMs,
   };

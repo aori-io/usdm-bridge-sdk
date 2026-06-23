@@ -1,14 +1,5 @@
 /// <reference types="vite/client" />
 
-interface ImportMetaEnv {
-  /**
-   * Direct LayerZero VT API key. Visible in client bundle — only use for
-   * local development. For production, switch to the proxy pattern shown in
-   * the sibling `privy-next-serverless` example.
-   */
-  readonly VITE_VT_API_KEY?: string;
-}
-
-interface ImportMeta {
-  readonly env: ImportMetaEnv;
-}
+// No VITE_-prefixed env vars: the Aori API key and RPC URLs are server-only
+// (read by the Vite dev/preview proxy in vite.config.ts) and never reach the
+// client bundle. The browser only talks to /api/aori and /api/rpc/{chainId}.

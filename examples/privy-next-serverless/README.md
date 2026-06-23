@@ -3,22 +3,23 @@
 Production-shaped Next.js 15 App Router demo of `@aori/usdm-bridge-sdk` using:
 
 - **[Privy](https://privy.io)** for wallet auth (embedded wallets, email, Google, external wallets)
-- **A serverless Route Handler** at `app/api/vt/[...path]/route.ts` that proxies every LayerZero VT API call from the browser, injecting the real API key from a **server-only** env var (`VT_API_KEY`, no `NEXT_PUBLIC_` prefix). The key is never sent to the client.
+- **A serverless Route Handler** at `app/api/aori/[...path]/route.ts` that proxies every Aori API call from the browser, injecting the real API key from a **server-only** env var (`AORI_API_KEY`, no `NEXT_PUBLIC_` prefix). The key is never sent to the client.
+- **A serverless RPC proxy** at `app/api/rpc/[chain]/route.ts` so the SDK's read-side RPC (allowance reads + receipt waits) goes through your own endpoints without exposing the URLs to the browser.
 
-If you only need a quick local demo and don't care about the key being visible in the browser, the sibling [`next-2`](../next-2/README.md) example is a smaller version that just reads `NEXT_PUBLIC_VT_API_KEY` from a client component.
+If you only need a quick local demo and don't care about the key being visible in the browser, the sibling [`react-6963`](../react-6963/README.md) example is a smaller version that just reads `VITE_AORI_API_KEY` from a client component.
 
 ## Architecture
 
 ```
-┌──────────────────┐    fetch /api/vt/quotes        ┌────────────────────────┐    fetch https://transfer.layerzero-api.com/v1/quotes
-│  Browser         │ ──────────────────────────────▶│  Next.js Route Handler │ ─────────────────────────────────────────────────▶ LayerZero VT API
-│  (UsdmBridgeSdk  │                                │  app/api/vt/[...path]  │      Authorization: x-api-key: $VT_API_KEY
-│   vtApiBaseUrl:  │ ◀──────────────────────────────│  (Node runtime)        │ ◀─────────────────────────────────────────────────
-│   '/api/vt')     │       proxied response         └────────────────────────┘
+┌──────────────────┐   fetch /api/aori/quote          ┌────────────────────────┐   fetch https://api.aori.io/quote
+│  Browser         │ ────────────────────────────────▶│  Next.js Route Handler │ ───────────────────────────────────▶ Aori API
+│  (UsdmBridgeSdk  │                                  │  app/api/aori/[...path]│      x-api-key: $AORI_API_KEY
+│   aoriApiBaseUrl:│ ◀────────────────────────────────│  (Node runtime)        │ ◀───────────────────────────────────
+│   '/api/aori')   │       proxied response           └────────────────────────┘
 └──────────────────┘
 ```
 
-The browser-side SDK is configured with `vtApiBaseUrl: '/api/vt'`, which makes it stop sending the `x-api-key` header itself (see `SdkEnvironment.getVtHeaders` — when `vtApiBaseUrl` is set, the SDK assumes a proxy is injecting the key). All three SDK call sites (`POST /quotes`, `POST /submit-signature`, `GET /status/{id}`) get caught by the catch-all `[...path]` route.
+The browser-side SDK is configured with `aoriApiBaseUrl: '/api/aori'`, which makes it stop sending the `x-api-key` header itself (see `SdkEnvironment.getAoriHeaders` — when `aoriApiBaseUrl` is set, the SDK assumes a proxy is injecting the key). The catch-all `[...path]` route catches **every** Aori call: the raw `fetch` paths (`POST /quote`, `POST /swap`, `GET /data/status/{orderHash}`) **and** the `@aori/aori-ts` client paths used for EIP-712 signing / native execution (`GET /chains`, `GET /domain`).
 
 ## Setup
 
@@ -31,7 +32,7 @@ The browser-side SDK is configured with `vtApiBaseUrl: '/api/vt'`, which makes i
 
 2. Get a Privy App ID from <https://dashboard.privy.io>.
 
-3. Get a LayerZero VT API key from the LayerZero team.
+3. Get an Aori API key from the Aori team.
 
 4. Configure env:
 
@@ -39,7 +40,8 @@ The browser-side SDK is configured with `vtApiBaseUrl: '/api/vt'`, which makes i
    cp .env.example .env.local
    # edit .env.local and set:
    #   NEXT_PUBLIC_PRIVY_APP_ID=...
-   #   VT_API_KEY=...                  ← no NEXT_PUBLIC_ prefix, server-only
+   #   AORI_API_KEY=...               ← no NEXT_PUBLIC_ prefix, server-only
+   #   <CHAIN>_RPC_URL=...            ← server-only RPC URLs, proxied per chain
    ```
 
 5. Install + run:
@@ -57,13 +59,16 @@ The browser-side SDK is configured with `vtApiBaseUrl: '/api/vt'`, which makes i
 examples/privy-next-serverless/
 ├── app/
 │   ├── api/
-│   │   └── vt/
-│   │       └── [...path]/
-│   │           └── route.ts   # Catch-all proxy, injects x-api-key server-side
+│   │   ├── aori/
+│   │   │   └── [...path]/
+│   │   │       └── route.ts   # Catch-all Aori proxy, injects x-api-key server-side
+│   │   └── rpc/
+│   │       └── [chain]/
+│   │           └── route.ts   # Per-chain JSON-RPC proxy, keeps RPC URLs server-side
 │   ├── layout.tsx             # Root layout, mounts <Providers>
 │   ├── providers.tsx          # Client component: <PrivyProvider>
 │   ├── page.tsx               # Client component: the demo UI
-│   ├── aori.config.ts         # SDK config (vtApiBaseUrl: '/api/vt', no apiKey)
+│   ├── aori.config.ts         # SDK config (aoriApiBaseUrl: '/api/aori', rpcOverrides → /api/rpc)
 │   └── globals.css
 ├── next.config.mjs
 ├── tsconfig.json
@@ -71,31 +76,30 @@ examples/privy-next-serverless/
 └── .env.example
 ```
 
-## How the proxy works
+## How the Aori proxy works
 
-`app/api/vt/[...path]/route.ts`:
+`app/api/aori/[...path]/route.ts`:
 
 - Runs on the Node runtime (`export const runtime = 'nodejs'`).
-- Reads `process.env.VT_API_KEY` server-side. Returns `500 { error: 'VT_API_KEY is not configured…' }` if missing — that's how you'll know if you forgot to set the env var.
-- Forwards method, query string, body (streamed), and most client headers to `https://transfer.layerzero-api.com/v1/...`. Hop-by-hop headers and any incoming `x-api-key` / `authorization` / `cookie` are stripped before forwarding.
+- Reads `process.env.AORI_API_KEY` server-side. Returns `500 { error: 'AORI_API_KEY is not configured…' }` if missing — that's how you'll know if you forgot to set the env var.
+- Forwards method, query string, body (streamed), and most client headers to `https://api.aori.io/...`. Hop-by-hop headers and any incoming `x-api-key` / `authorization` / `cookie` are stripped before forwarding.
 - Streams the upstream response body back to the browser with the same status code.
-- Defaults to the LayerZero production base URL; override per-environment via `VT_API_UPSTREAM` if you ever need to point at a staging endpoint.
+- Defaults to the Aori production base URL; override per-environment via `AORI_API_UPSTREAM` if you ever need to point at a staging endpoint.
 
-This proxy is intentionally minimal so it stays easy to read. In real deployments you'd typically want to add:
+In real deployments you'd typically also add rate limiting / per-user quotas, origin / CSRF checks, and logging / metrics on this route.
 
-- **Rate limiting / per-user quotas** (e.g. via the user's session or Privy user ID).
-- **Origin / CSRF checks** so other websites can't shell into your VT quota by hitting your proxy from their pages.
-- **Logging / metrics** so you can see what the SDK is asking for.
-- **Caching** for any responses that are safely cacheable (most aren't — quotes are user-specific and short-lived).
+## How the RPC proxy works
 
-## SDK config (the only thing that differs from the simple example)
+`app/api/rpc/[chain]/route.ts` maps a chain id path segment to a server-only `<CHAIN>_RPC_URL` env var and forwards the JSON-RPC POST body upstream. The SDK's `rpcOverrides` (in `aori.config.ts`) point at `/api/rpc/{chainId}`, so allowance reads and receipt waits run through your endpoints with the URLs never leaving the server. Chains without a configured upstream return `501`.
+
+## SDK config (what differs from the simple example)
 
 ```ts
 // app/aori.config.ts
 export const usdmBridgeConfig: UsdmBridgeConfig = {
-  vtApiBaseUrl: '/api/vt',           // ← every quote/submit/status hits the proxy
+  aoriApiBaseUrl: '/api/aori',        // ← every quote/swap/status/chains/domain hits the proxy
+  rpcOverrides,                        // ← /api/rpc/{chainId} per supported chain
   tokens: { /* ... */ },
-  settings: { defaultSlippage: 0.01 },
 };
 ```
 
@@ -103,12 +107,12 @@ There is **no** `apiKey` field on the client. The SDK's `SdkEnvironment` enforce
 
 ```ts
 // from src/api/environment.ts
-if (!this.vtApiBaseUrl && this.apiKey) {
+if (!this.aoriApiBaseUrl && this.apiKey) {
   headers['x-api-key'] = this.apiKey;
 }
 ```
 
-When `vtApiBaseUrl` is set, the client never sends `x-api-key`. The proxy is the only thing that knows the key.
+When `aoriApiBaseUrl` is set, the client never sends `x-api-key`. The proxy is the only thing that knows the key.
 
 ## How Privy plugs into the SDK
 
@@ -140,4 +144,4 @@ That's the entire Privy-specific surface area. The same pattern works for any wa
 
 - `app/providers.tsx` is marked `'use client'` because Privy's provider needs the browser runtime.
 - `app/page.tsx` is a client component for the same reason (wallet state, signing, etc.).
-- `app/api/vt/[...path]/route.ts` is the only server-side code. It runs on Vercel as a Serverless Function (or on whatever Node host you deploy to).
+- `app/api/aori/[...path]/route.ts` and `app/api/rpc/[chain]/route.ts` are the only server-side code. They run on Vercel as Serverless Functions (or on whatever Node host you deploy to).

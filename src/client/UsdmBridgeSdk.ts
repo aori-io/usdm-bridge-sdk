@@ -1,11 +1,13 @@
 import type { Hash } from 'viem';
+import type { QuoteResponse, SwapResponse } from '@aori/aori-ts';
 import { SdkEnvironment } from '../api/environment';
 import {
   type RequestQuoteParams,
   requestQuote,
 } from '../api/quotes';
-import { submitSignature, type SubmitSignatureParams } from '../api/submit';
+import { submitSwap, type SubmitSwapParams } from '../api/submit';
 import {
+  type OrderStatusResult,
   type PollOrderStatusOptions,
   pollOrderStatus,
 } from '../api/status';
@@ -27,12 +29,10 @@ import {
 } from '../swap/execute';
 import {
   type SignAndSubmitParams,
-  handleApprovalStep,
-  sendTransactionStep,
+  ensureAllowance,
   signAndSubmit,
 } from '../swap/steps';
 import { type SwapWalletClient } from '../swap/walletClient';
-import type { VtOrderStatus, VtQuote, VtUserStep } from '../types/vt';
 
 const sameTokenRef = (a: TokenRef, b: { chainId: number; address: string }) =>
   a.chainId === b.chainId && a.address.toLowerCase() === b.address.toLowerCase();
@@ -45,7 +45,7 @@ export class UsdmBridgeSdk {
     this.config = config;
     this.env = new SdkEnvironment({
       apiKey: config.apiKey,
-      vtApiBaseUrl: config.vtApiBaseUrl,
+      aoriApiBaseUrl: config.aoriApiBaseUrl,
       rpcOverrides: config.rpcOverrides,
     });
   }
@@ -79,10 +79,10 @@ export class UsdmBridgeSdk {
   }
 
   /**
-   * Fetch a single quote from the LayerZero VT API. Enforces
-   * `tokens.supported*` allow-lists before hitting the network.
+   * Fetch a single quote from the Aori API. Enforces `tokens.supported*`
+   * allow-lists before hitting the network.
    */
-  async getQuote(params: RequestQuoteParams): Promise<VtQuote> {
+  async getQuote(params: RequestQuoteParams): Promise<QuoteResponse> {
     const input = { chainId: params.srcChainId, address: params.srcTokenAddress };
     const output = { chainId: params.dstChainId, address: params.dstTokenAddress };
     if (!this.isPairAllowed(input, output)) {
@@ -91,21 +91,15 @@ export class UsdmBridgeSdk {
       );
     }
 
-    const defaultFeeTolerancePercent =
-      this.config.settings?.defaultSlippage != null
-        ? this.config.settings.defaultSlippage * 100
-        : undefined;
-
     return requestQuote(params, {
       env: this.env,
-      defaultFeeTolerancePercent,
       defaultTimeoutMs: this.config.settings?.quoteTimeoutMs,
     });
   }
 
   /**
    * High-level swap orchestration. See `executeSwap` in `swap/execute.ts` for
-   * the per-step semantics.
+   * the native vs ERC20 semantics.
    */
   executeSwap(params: ExecuteSwapParams): Promise<ExecuteSwapResult> {
     return executeSwap(params, this.env);
@@ -114,23 +108,21 @@ export class UsdmBridgeSdk {
   /**
    * One-shot end-to-end bridge: runs `executeSwap`, waits the deposit-chain
    * settle delay, polls until terminal status, and fires
-   * `onSuccess`/`onFailure`/`onSettled` with a single `BridgeResult`. Use this
-   * when you want a single call that resolves only after the destination-chain
-   * tx is observable. See `bridge` in `swap/bridge.ts`.
+   * `onSuccess`/`onFailure`/`onSettled` with a single `BridgeResult`.
    */
   bridge(params: BridgeParams): Promise<BridgeResult> {
     return bridge(params, this.env);
   }
 
   /**
-   * Poll `/status/{quoteId}` until terminal status, deadline, or abort.
+   * Poll `/data/status/{orderHash}` until terminal status, deadline, or abort.
    * Defaults to `settings.pollingIntervalMs` and `settings.statusTimeoutMs`.
    */
   pollStatus(
-    quoteId: string,
+    orderHash: string,
     opts: PollOrderStatusOptions = {},
-  ): Promise<VtOrderStatus> {
-    return pollOrderStatus(quoteId, this.env, {
+  ): Promise<OrderStatusResult> {
+    return pollOrderStatus(orderHash, this.env, {
       interval: this.config.settings?.pollingIntervalMs,
       timeout: this.config.settings?.statusTimeoutMs,
       ...opts,
@@ -139,31 +131,24 @@ export class UsdmBridgeSdk {
 
   // ── Low-level primitives (also exported as standalone fns) ────────────────
 
-  handleApprovalStep(params: {
-    step: VtUserStep;
+  ensureAllowance(params: {
     walletClient: SwapWalletClient;
     ownerAddress: string;
-    quote: VtQuote;
+    tokenAddress: string;
+    spenderAddress: string;
+    chainId: number;
+    amount: bigint;
     onTxHash?: (hash: Hash, kind: 'approval-reset' | 'approval') => void;
   }): Promise<boolean> {
-    return handleApprovalStep({ ...params, env: this.env });
+    return ensureAllowance({ ...params, env: this.env });
   }
 
-  sendTransactionStep(params: {
-    step: VtUserStep;
-    walletClient: SwapWalletClient;
-    userAddress: string;
-    fallbackChainKey?: string;
-  }): Promise<Hash> {
-    return sendTransactionStep(params);
-  }
-
-  signAndSubmit(params: Omit<SignAndSubmitParams, 'env'>): Promise<{ quoteId: string; signature: string }> {
+  signAndSubmit(params: Omit<SignAndSubmitParams, 'env'>): Promise<{ orderHash: string; signature: string }> {
     return signAndSubmit({ ...params, env: this.env });
   }
 
-  submitSignature(params: SubmitSignatureParams): Promise<void> {
-    return submitSignature(params, this.env);
+  submitSwap(params: SubmitSwapParams): Promise<SwapResponse> {
+    return submitSwap(params, this.env);
   }
 
   screenWallet(address: string): Promise<ScreeningResult> {

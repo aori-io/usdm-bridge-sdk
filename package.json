@@ -1,7 +1,7 @@
 {
   "name": "@aori/usdm-bridge-sdk",
   "version": "0.1.0",
-  "description": "Headless TypeScript SDK for the LayerZero VT API powering Aori USDM bridging — quote, swap, and status tracking without UI.",
+  "description": "Headless TypeScript SDK for the Aori API powering Aori USDM bridging — quote, swap, and status tracking without UI.",
   "license": "UNLICENSED",
   "type": "module",
   "private": false,
@@ -47,5 +47,8 @@
     "tsup": "^8.4.0",
     "typescript": "^5",
     "viem": "^2"
+  },
+  "dependencies": {
+    "@aori/aori-ts": "^0.3.5"
   }
 }

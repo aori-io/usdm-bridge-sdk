@@ -1,15 +1,17 @@
 /**
  * Minimal chain registry distilled from the widget's `chainsConfig.ts`.
  *
- * Only the fields needed by the SDK are tracked: the LayerZero chain key (used
- * in API request bodies), default public RPC URLs (used as fallback when the
+ * Only the fields needed by the SDK are tracked: the Aori chain key (used in
+ * /quote request bodies), default public RPC URLs (used as fallback when the
  * integrator doesn't override), and `blockTimeMs` (used to delay status polling
- * after a native deposit, mirroring the widget behavior).
+ * after a native deposit, mirroring the widget behavior). The Aori settlement
+ * contract address (ERC20 approval spender) is sourced at runtime from
+ * `aori.getChain(...)`, so it is not duplicated here.
  */
 
 export interface SdkChainConfig {
   id: number;
-  /** LayerZero VT API chain key (sent in /quotes request bodies). */
+  /** Aori chain key (sent as inputChain/outputChain in /quote request bodies). */
   key: string;
   /** Public RPC fallbacks. Integrators should override via `rpcOverrides`. */
   rpcUrls: string[];

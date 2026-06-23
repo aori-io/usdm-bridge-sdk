@@ -64,6 +64,26 @@ export async function ethersSignerToWalletClient(
     throw new Error('ethersSignerToWalletClient: signer has no provider and no chain.id was passed');
   }
 
+  // Resolve the wallet's *live* chain id from the underlying provider.
+  const getLiveChainId = async (): Promise<number> => {
+    try {
+      if (signer.provider?.send) {
+        const hex = (await signer.provider.send('eth_chainId', [])) as string | number | null;
+        if (hex != null) {
+          chainId = typeof hex === 'string' ? parseInt(hex, 16) : Number(hex);
+          return chainId;
+        }
+      } else if (signer.provider?.getNetwork) {
+        const network = await signer.provider.getNetwork();
+        chainId = Number(network.chainId);
+        return chainId;
+      }
+    } catch {
+      /* fall back to the cached value below */
+    }
+    return chainId;
+  };
+
   const eip1193 = {
     request: async ({ method, params }: { method: string; params?: unknown[] }) => {
       switch (method) {
@@ -72,7 +92,7 @@ export async function ethersSignerToWalletClient(
           return [address];
 
         case 'eth_chainId':
-          return `0x${chainId.toString(16)}`;
+          return `0x${(await getLiveChainId()).toString(16)}`;
 
         case 'eth_sendTransaction': {
           const tx = ((params ?? [])[0] ?? {}) as {
@@ -96,13 +116,22 @@ export async function ethersSignerToWalletClient(
           const [, payload] = (params ?? []) as [unknown, string | object];
           const parsed = (typeof payload === 'string' ? JSON.parse(payload) : payload) as {
             domain: Record<string, unknown>;
-            types: Record<string, unknown>;
+            types: Record<string, Array<{ name: string; type: string }>>;
             message: Record<string, unknown>;
           };
           // ethers v6 rejects the EIP712Domain entry; viem includes it in the
           // serialized payload. Strip it before delegating.
-          const { EIP712Domain: _omit, ...types } = parsed.types as Record<string, unknown>;
-          return signer.signTypedData(parsed.domain, types, parsed.message);
+          const { EIP712Domain, ...types } = parsed.types;
+
+          const domainFields = Array.isArray(EIP712Domain)
+            ? EIP712Domain.map((f) => f.name)
+            : Object.keys(parsed.domain);
+          const domain: Record<string, unknown> = {};
+          for (const name of domainFields) {
+            if (parsed.domain[name] !== undefined) domain[name] = parsed.domain[name];
+          }
+
+          return signer.signTypedData(domain, types, parsed.message);
         }
 
         case 'wallet_switchEthereumChain': {

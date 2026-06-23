@@ -1,32 +1,42 @@
 import type { SdkEnvironment } from './environment';
-import type { VtOrderStatus } from '../types/vt';
+
+/**
+ * Normalized order status returned by the poller. Sourced from the Aori
+ * `GET /data/status/{orderHash}` response (`status` plus, for received/
+ * completed states, `txHash`/`txUrl`).
+ */
+export interface OrderStatusResult {
+  status: string;
+  txHash?: string;
+  txUrl?: string;
+  error?: string;
+  timestamp?: number;
+}
 
 export interface PollOrderStatusOptions {
-  onStatusChange?: (status: VtOrderStatus) => void;
+  onStatusChange?: (status: OrderStatusResult) => void;
   /**
    * Fires once for any terminal state (success **or** failure). Equivalent to
    * `onSettled`. Kept for backward compatibility — prefer the semantic
    * `onSuccess` / `onFailure` / `onSettled` hooks for new code.
    */
-  onComplete?: (status: VtOrderStatus) => void | Promise<void>;
-  /** Fires once when the order reaches `SUCCEEDED` or `COMPLETED`. Awaited before the promise resolves. */
-  onSuccess?: (status: VtOrderStatus) => void | Promise<void>;
-  /** Fires once when the order reaches `FAILED` or `CANCELLED`. Awaited before the promise resolves. */
-  onFailure?: (status: VtOrderStatus) => void | Promise<void>;
+  onComplete?: (status: OrderStatusResult) => void | Promise<void>;
+  /** Fires once when the order reaches `COMPLETED`/`SUCCEEDED`. Awaited before the promise resolves. */
+  onSuccess?: (status: OrderStatusResult) => void | Promise<void>;
+  /** Fires once when the order reaches `FAILED`/`CANCELLED`. Awaited before the promise resolves. */
+  onFailure?: (status: OrderStatusResult) => void | Promise<void>;
   /** Fires once on any terminal state. Awaited before the promise resolves. */
-  onSettled?: (status: VtOrderStatus) => void | Promise<void>;
+  onSettled?: (status: OrderStatusResult) => void | Promise<void>;
   onError?: (error: Error) => void;
   /** Poll interval (ms). Default 4000. */
   interval?: number;
   /** Total polling deadline (ms). Default 300000. */
   timeout?: number;
-  /** Optional source-chain tx hash, forwarded to the status endpoint as `?txHash=`. */
-  txHash?: string;
   /** Abort the poll loop early. */
   signal?: AbortSignal;
 }
 
-const SUCCESS_STATUSES = ['SUCCEEDED', 'COMPLETED'] as const;
+const SUCCESS_STATUSES = ['COMPLETED', 'SUCCEEDED'] as const;
 const FAILURE_STATUSES = ['FAILED', 'CANCELLED'] as const;
 const TERMINAL_STATUSES: readonly string[] = [...SUCCESS_STATUSES, ...FAILURE_STATUSES];
 
@@ -46,16 +56,16 @@ export function isFailureStatus(status: string): boolean {
 }
 
 /**
- * Polls GET /status/{quoteId} until a terminal status is reached, the
- * deadline elapses, or the abort signal fires. Mirrors the resilience tactics
- * from the widget's `pollOrderStatus`: 404s and "not found" 400s during the
- * settlement warm-up window keep retrying up to per-class limits.
+ * Polls GET /data/status/{orderHash} until a terminal status is reached, the
+ * deadline elapses, or the abort signal fires. Tolerates the settlement
+ * warm-up window: 404s (order not indexed yet) retry until the deadline, and
+ * "not found" 400s retry up to a budget.
  */
 export async function pollOrderStatus(
-  quoteId: string,
+  orderHash: string,
   env: SdkEnvironment,
   options: PollOrderStatusOptions = {},
-): Promise<VtOrderStatus> {
+): Promise<OrderStatusResult> {
   const {
     onStatusChange,
     onComplete,
@@ -65,11 +75,10 @@ export async function pollOrderStatus(
     onError,
     interval = 4_000,
     timeout = 300_000,
-    txHash,
     signal,
   } = options;
 
-  const baseUrl = env.getVtApiUrl();
+  const baseUrl = env.getAoriApiUrl();
 
   let lastStatus: string | null = null;
   const startTime = Date.now();
@@ -79,9 +88,7 @@ export async function pollOrderStatus(
   const MAX_CONSECUTIVE_400 = 10;
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-  const queryString = txHash ? `?txHash=${txHash}` : '';
-
-  return new Promise<VtOrderStatus>((resolve, reject) => {
+  return new Promise<OrderStatusResult>((resolve, reject) => {
     const checkStatus = async (): Promise<void> => {
       try {
         if (signal?.aborted) {
@@ -98,21 +105,19 @@ export async function pollOrderStatus(
           return;
         }
 
-        const response = await fetch(`${baseUrl}/status/${quoteId}${queryString}`, {
-          headers: env.getVtHeaders(),
+        const response = await fetch(`${baseUrl}/data/status/${orderHash}`, {
+          headers: env.getAoriHeaders(),
           signal,
         });
 
         if (response.status === 404) {
+          // Order not indexed yet (deposit still mining) — keep polling.
           timeoutId = setTimeout(checkStatus, interval);
           return;
         }
 
         if (response.status === 400) {
           const body = await response.text();
-          // 400 + "expired" is unambiguously terminal — stop on first occurrence.
-          // Only applies to 400 responses; a non-400 status field that mentions
-          // "expired" is a normal status transition and must not be short-circuited.
           if (body.includes('expired')) {
             if (timeoutId) clearTimeout(timeoutId);
             const err = new Error('Order expired or not found');
@@ -120,8 +125,6 @@ export async function pollOrderStatus(
             reject(err);
             return;
           }
-          // 400 + "not found" only: transient during the deposit-indexing window.
-          // Retry up to the budget before giving up.
           if (body.includes('not found')) {
             if (++consecutive400Count >= MAX_CONSECUTIVE_400) {
               if (timeoutId) clearTimeout(timeoutId);
@@ -140,7 +143,7 @@ export async function pollOrderStatus(
           throw new Error(`Failed to fetch order status: ${await response.text()}`);
         }
 
-        const status = (await response.json()) as VtOrderStatus;
+        const status = (await response.json()) as OrderStatusResult;
 
         if (!status || typeof status !== 'object' || !status.status) {
           throw new Error(`Invalid status response format: ${JSON.stringify(status)}`);

@@ -1,30 +1,30 @@
+import type { SwapRequest, SwapResponse } from '@aori/aori-ts';
 import type { SdkEnvironment } from './environment';
 
-export interface SubmitSignatureParams {
-  quoteId: string;
-  signatures: string[];
-}
+export type SubmitSwapParams = SwapRequest;
 
 /**
- * POST /submit-signature — relays a signed quote to the LayerZero VT API for
- * settlement. Throws when the API returns a non-2xx response.
+ * POST /swap — submits a signed order (ERC20) to the Aori API for settlement.
+ * For native swaps the deposit is sent on-chain via `executeSwap` instead.
+ * Throws when the API returns a non-2xx response.
  */
-export async function submitSignature(
-  params: SubmitSignatureParams,
+export async function submitSwap(
+  params: SubmitSwapParams,
   env: SdkEnvironment,
-): Promise<void> {
-  const res = await fetch(`${env.getVtApiUrl()}/submit-signature`, {
+): Promise<SwapResponse> {
+  const res = await fetch(`${env.getAoriApiUrl()}/swap`, {
     method: 'POST',
-    headers: env.getVtHeaders(),
-    body: JSON.stringify({
-      quoteId: params.quoteId,
-      signatures: params.signatures,
-    }),
+    headers: env.getAoriHeaders(),
+    body: JSON.stringify({ orderHash: params.orderHash, signature: params.signature }),
   });
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({} as any));
-    const msg = (errBody as { message?: string })?.message || `Submit failed: ${res.status}`;
+    const msg = (errBody as { error?: string; message?: string })?.error
+      || (errBody as { message?: string })?.message
+      || `Submit failed: ${res.status}`;
     throw new Error(msg);
   }
+
+  return (await res.json()) as SwapResponse;
 }

@@ -39,17 +39,32 @@ export const USDM_DECIMALS = 18;
 
 // ── Bridge SDK config ────────────────────────────────────────────────────────
 //
-// SECURITY: this example reads the LayerZero VT key from a VITE_* env var,
-// which Vite inlines into the client bundle at build time. Anyone visiting
-// the site can extract it from devtools. This is fine for local dev and
-// personal demos, but use the `privy-next-serverless` example for anything
-// reachable from the public internet.
+// This example talks ONLY to its own origin: the Aori API key and the RPC URLs
+// live server-side and are injected by the Vite dev/preview proxy plugin (see
+// `vite.config.ts` + `dev-proxy.ts`). Nothing secret is inlined into the client
+// bundle.
+//
+//   - `aoriApiBaseUrl: '/api/aori'` → every quote/swap/status/chains/domain
+//     call hits our proxy, which adds `x-api-key` from the server-only
+//     `AORI_API_KEY` env var. Because `aoriApiBaseUrl` is set, the SDK does NOT
+//     send the key from the client.
+//   - `rpcOverrides` → `/api/rpc/{chainId}` so allowance reads + receipt waits
+//     are forwarded to private RPC URLs server-side, never exposed to the page.
+//
+// NOTE: the proxy runs in Vite's Node server (`vite dev` / `vite preview`). A
+// static-only `vite build` deploy has no server — host the two routes on your
+// platform's functions for production, or use the privy-next-serverless example.
+
+const ORIGIN = typeof window !== 'undefined' ? window.location.origin : '';
+const rpcOverrides: Record<number, string> = Object.fromEntries(
+  [1, 10, 143, DST_CHAIN_ID, 8453, 42161].map((id) => [id, `${ORIGIN}/api/rpc/${id}`]),
+);
 
 export const usdmBridgeConfig: UsdmBridgeConfig = {
-  apiKey: import.meta.env.VITE_VT_API_KEY,
+  aoriApiBaseUrl: '/api/aori',
+  rpcOverrides,
   tokens: {
     supportedInputTokens:  INPUT_TOKENS.map((t) => ({ chainId: t.chainId, address: t.address })),
     supportedOutputTokens: [{ chainId: DST_CHAIN_ID, address: USDM_MEGAETH }],
   },
-  settings: { defaultSlippage: 0.01 },
 };

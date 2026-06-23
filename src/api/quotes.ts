@@ -1,8 +1,8 @@
 import { parseUnits, getAddress } from 'viem';
+import type { QuoteRequest, QuoteResponse } from '@aori/aori-ts';
 import type { SdkEnvironment } from './environment';
 import { chainIdToKey } from '../chains/chainKeys';
 import { QuoteRequestError } from '../errors';
-import type { VtQuote, VtQuotesResponse } from '../types/vt';
 
 export interface RequestQuoteParams {
   srcChainId: number;
@@ -26,12 +26,7 @@ export interface RequestQuoteParams {
   srcWalletAddress: string;
   /** Defaults to `srcWalletAddress`. */
   dstWalletAddress?: string;
-  options?: {
-    /** Fee tolerance percent (1 = 1%). Defaults to `settings.defaultSlippage * 100` or `2`. */
-    feeTolerancePercent?: number;
-    amountType?: 'EXACT_SRC_AMOUNT' | 'EXACT_DST_AMOUNT';
-  };
-  /** Hard timeout for this single quote fetch. Default: env.quoteTimeoutMs or 15000. */
+  /** Hard timeout for this single quote fetch. Default: ctx.defaultTimeoutMs or 15000. */
   timeoutMs?: number;
   /** External abort signal, composed with the internal timeout. */
   signal?: AbortSignal;
@@ -39,8 +34,6 @@ export interface RequestQuoteParams {
 
 export interface RequestQuoteContext {
   env: SdkEnvironment;
-  /** Default fee tolerance percent, applied when `options.feeTolerancePercent` is missing. */
-  defaultFeeTolerancePercent?: number;
   /** Default request timeout. */
   defaultTimeoutMs?: number;
 }
@@ -48,8 +41,7 @@ export interface RequestQuoteContext {
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 /**
- * Normalize the user-facing `amount` into a raw on-chain units string suitable
- * for the VT API.
+ * Normalize the user-facing `amount` into a raw on-chain units string.
  *
  * Contract:
  *  - `bigint` is always raw on-chain units. No `decimals` needed.
@@ -57,10 +49,8 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
  *    REQUIRED. `parseUnits(amount, decimals)` is applied. `"1"`, `"1.0"`,
  *    `1` all map to the same raw value.
  *
- * Digit-only strings are intentionally NOT treated as raw units — that
- * overloading was a footgun (callers wired a UI text input into `amount`
- * along with `srcTokenDecimals` and silently got 1e-decimals of the value
- * they meant). Pass raw values as `bigint` to disambiguate.
+ * Digit-only strings are intentionally NOT treated as raw units — pass raw
+ * values as `bigint` to disambiguate.
  */
 function normalizeAmount(
   amount: RequestQuoteParams['amount'],
@@ -84,9 +74,7 @@ function normalizeAmount(
 }
 
 /**
- * Compose an external `AbortSignal` with an internal timeout. Returns the
- * combined signal plus a `cancel` to clear the timer if the caller finishes
- * early.
+ * Compose an external `AbortSignal` with an internal timeout.
  */
 function withTimeout(timeoutMs: number, external?: AbortSignal): { signal: AbortSignal; cancel: () => void } {
   const controller = new AbortController();
@@ -105,21 +93,15 @@ function withTimeout(timeoutMs: number, external?: AbortSignal): { signal: Abort
   };
 }
 
-function selectQuote(quotes: VtQuote[]): VtQuote | undefined {
-  // Match the widget: prefer AORI_V1 routes, fall back to first.
-  const aori = quotes.find((q) => q.routeSteps?.[0]?.type === 'AORI_V1');
-  return aori ?? quotes[0];
-}
-
 /**
- * POST /quotes — fetches quotes from the LayerZero VT API and returns the
- * preferred one (AORI_V1 if available). Throws `QuoteRequestError` for HTTP
- * errors or empty result sets.
+ * POST /quote — fetches a quote from the Aori API. Throws `QuoteRequestError`
+ * for HTTP errors or a missing order hash. Uses raw `fetch` (relative-path
+ * friendly in the browser); the EIP-712 signing path uses the aori-ts client.
  */
 export async function requestQuote(
   params: RequestQuoteParams,
   ctx: RequestQuoteContext,
-): Promise<VtQuote> {
+): Promise<QuoteResponse> {
   const {
     srcChainId,
     dstChainId,
@@ -129,31 +111,23 @@ export async function requestQuote(
     srcTokenDecimals,
     srcWalletAddress,
     dstWalletAddress,
-    options,
   } = params;
 
-  const srcChainKey = chainIdToKey(srcChainId);
-  const dstChainKey = chainIdToKey(dstChainId);
-  if (!srcChainKey) throw new Error(`Unknown srcChainId: ${srcChainId}`);
-  if (!dstChainKey) throw new Error(`Unknown dstChainId: ${dstChainId}`);
+  const inputChain = chainIdToKey(srcChainId);
+  const outputChain = chainIdToKey(dstChainId);
+  if (!inputChain) throw new Error(`Unknown srcChainId: ${srcChainId}`);
+  if (!outputChain) throw new Error(`Unknown dstChainId: ${dstChainId}`);
 
   const normalizedAmount = normalizeAmount(amount, srcTokenDecimals);
 
-  const feeTolerancePercent =
-    options?.feeTolerancePercent ?? ctx.defaultFeeTolerancePercent ?? 2;
-
-  const body = {
-    srcChainKey,
-    dstChainKey,
-    srcTokenAddress: getAddress(srcTokenAddress),
-    dstTokenAddress: getAddress(dstTokenAddress),
-    amount: normalizedAmount,
-    srcWalletAddress: srcWalletAddress || ZERO_ADDRESS,
-    dstWalletAddress: dstWalletAddress || srcWalletAddress || ZERO_ADDRESS,
-    options: {
-      amountType: options?.amountType ?? 'EXACT_SRC_AMOUNT',
-      feeTolerance: { type: 'PERCENT', amount: feeTolerancePercent },
-    },
+  const body: QuoteRequest = {
+    offerer: srcWalletAddress || ZERO_ADDRESS,
+    recipient: dstWalletAddress || srcWalletAddress || ZERO_ADDRESS,
+    inputToken: getAddress(srcTokenAddress),
+    outputToken: getAddress(dstTokenAddress),
+    inputAmount: normalizedAmount,
+    inputChain,
+    outputChain,
   };
 
   const timeoutMs = params.timeoutMs ?? ctx.defaultTimeoutMs ?? 15_000;
@@ -161,9 +135,9 @@ export async function requestQuote(
 
   let res: Response;
   try {
-    res = await fetch(`${ctx.env.getVtApiUrl()}/quotes`, {
+    res = await fetch(`${ctx.env.getAoriApiUrl()}/quote`, {
       method: 'POST',
-      headers: ctx.env.getVtHeaders(),
+      headers: ctx.env.getAoriHeaders(),
       body: JSON.stringify(body),
       signal,
     });
@@ -173,17 +147,22 @@ export async function requestQuote(
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({} as any));
-    const msg = (errBody as { message?: string })?.message || res.statusText;
+    const msg = (errBody as { error?: string; message?: string })?.error
+      || (errBody as { message?: string })?.message
+      || res.statusText;
     throw new QuoteRequestError(`Quote request failed: ${msg}`, { status: res.status });
   }
 
-  const data = (await res.json()) as VtQuotesResponse;
-  const quotes = data.quotes ?? [];
-  const selected = selectQuote(quotes);
-  if (!selected) {
-    throw new QuoteRequestError('No quotes returned for this pair', { emptyQuotes: true });
+  const raw = (await res.json()) as QuoteResponse;
+  if (!raw?.orderHash) {
+    throw new QuoteRequestError('No quote returned for this pair', { emptyQuotes: true });
   }
 
-  selected._receivedAt = Date.now();
-  return selected;
+  // The Aori API returns startTime/endTime as numeric strings; coerce to
+  // numbers so downstream freshness/expiry checks don't choke.
+  return {
+    ...raw,
+    startTime: Number(raw.startTime),
+    endTime: Number(raw.endTime),
+  };
 }

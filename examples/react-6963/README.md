@@ -9,7 +9,7 @@ Same UI/flow as `privy-next-serverless`, but rips out the wallet kit:
 
 This is the **shortest possible path** from a fresh React app to a working bridge — useful for understanding exactly what an integrator is responsible for vs. what the SDK does for you.
 
-> **Use this only for local development or personal demos.** This example reads `VITE_VT_API_KEY` from the env, which Vite inlines into the client bundle at build time and is visible to anyone who loads the page. For production, use the sibling [`privy-next-serverless`](../privy-next-serverless/README.md) example, which keeps the key on a Next.js server route.
+> **Secrets stay server-side.** The Aori API key and RPC URLs live in non-`VITE_` env vars and are injected by a small proxy plugin running in Vite's dev/preview server (`vite.config.ts` + `dev-proxy.ts`) — nothing secret is inlined into the client bundle. The browser only ever talks to `/api/aori` and `/api/rpc/{chainId}`. **Caveat:** that proxy only exists while Vite's Node server is running (`npm run dev` / `npm run preview`). A static-only `vite build` deploy has no server, so for production you'd host those two routes on your platform's functions — or just use the sibling [`privy-next-serverless`](../privy-next-serverless/README.md) example, which deploys them natively.
 
 [eip-6963]: https://eips.ethereum.org/EIPS/eip-6963
 
@@ -42,12 +42,25 @@ That's also why these two examples can have wildly different connection layers b
 | Wallet → provider        | `provider.request({method:'eth_requestAccounts'})`   | `wallet.getEthereumProvider()`                                                            |
 | Chain switching          | `ChainSwitch(walletClient, id)` (SDK primitive)      | `wallet.switchChain(id)` (Privy wraps the same RPC)                                       |
 | Add chain to wallet      | Wallet's own UX, prompted on first switch attempt    | Pre-listed in Privy `supportedChains`                                                     |
-| API key strategy         | `VITE_VT_API_KEY` inlined at build time              | `VT_API_KEY` server-only behind `/api/vt`                                                 |
+| API key strategy         | `AORI_API_KEY` server-only behind `/api/aori` (Vite dev/preview proxy) | `AORI_API_KEY` server-only behind `/api/aori` (Next route handler)            |
+| RPC strategy             | `*_RPC_URL` server-only behind `/api/rpc/{id}` (Vite dev/preview proxy) | `*_RPC_URL` server-only behind `/api/rpc/{id}` (Next route handler)           |
+| Server in production     | ❌ static build has no server — host the routes on your platform's functions | ✅ Next.js ships the server runtime                                          |
 | Embedded / social wallets| ❌ No — only injected wallets that announce via 6963 | ✅ Yes — Privy creates an embedded wallet for users without one                          |
 | External deps for wallet | none (just `viem`)                                   | `@privy-io/react-auth`                                                                    |
 | SDK call site            | identical                                            | identical                                                                                 |
 
-The wallet-kit decision is independent from the API-key decision. If you wanted EIP-6963 in production, you'd combine this example's wallet layer with `privy-next-serverless`'s server proxy.
+The wallet-kit decision is independent from the API-key/RPC decision. Both examples keep secrets server-side; the only real difference is that Next.js gives you a production server runtime out of the box, whereas the Vite proxy here lives in the dev/preview server (you'd move it to platform functions for a static deploy).
+
+## Server-side proxying (how secrets stay off the client)
+
+`vite.config.ts` registers `dev-proxy.ts`, a Vite plugin that adds two routes to Vite's Node dev/preview server:
+
+| Route | Forwards to | Secret source (server-only env) |
+| ----- | ----------- | ------------------------------- |
+| `/api/aori/*` | `https://api.aori.io/*` with `x-api-key` injected | `AORI_API_KEY` |
+| `/api/rpc/{chainId}` | that chain's RPC endpoint | `ETHEREUM_RPC_URL`, `BASE_RPC_URL`, … |
+
+`src/aori.config.ts` sets `aoriApiBaseUrl: '/api/aori'` and `rpcOverrides → /api/rpc/{chainId}`. Because `aoriApiBaseUrl` is set, the SDK stops sending `x-api-key` from the client (see `SdkEnvironment.getAoriHeaders`) — the proxy is the only thing holding the key. None of these vars use the `VITE_` prefix, so Vite never inlines them into the bundle.
 
 ## Setup
 
@@ -58,15 +71,20 @@ The wallet-kit decision is independent from the API-key decision. If you wanted 
    npm run build
    ```
 
-2. Get a LayerZero VT API key from the LayerZero team.
+2. Get an Aori API key from the Aori team.
 
-3. Configure env:
+3. Configure env (all server-only — no `VITE_` prefix):
 
    ```bash
    cp .env.example .env
    # edit .env and set:
-   #   VITE_VT_API_KEY=...
+   #   AORI_API_KEY=...
+   #   ETHEREUM_RPC_URL=... (and any other chains you bridge from/to)
    ```
+
+   These are read by the Vite dev/preview proxy (`vite.config.ts`) and never
+   reach the client bundle. Unset chains fall back to nothing — set the ones
+   you use, or the `/api/rpc/{id}` route returns 501 for them.
 
 4. Install + run:
 
@@ -123,18 +141,18 @@ The wallet-kit-specific surface area for the entire example is `useEip6963.ts`. 
 ```
 examples/react-6963/
 ├── index.html              # Vite entry HTML, mounts #root
-├── vite.config.ts          # Vite config (port 3000, excludes SDK from prebundling)
+├── vite.config.ts          # Vite config (port 3000, registers the proxy plugin, excludes SDK from prebundling)
+├── dev-proxy.ts            # Vite plugin: /api/aori + /api/rpc proxy (injects key/RPC server-side)
 ├── tsconfig.json
-├── tsconfig.node.json
 ├── package.json            # No wallet-kit deps. Only react, react-dom, viem, the SDK
 ├── .env.example
 └── src/
     ├── main.tsx            # React entry: createRoot + <App/>  (no <Providers>!)
     ├── App.tsx             # The whole demo UI + wallet picker
     ├── useEip6963.ts       # ~70 LOC EIP-6963 React hook
-    ├── aori.config.ts      # SDK config (reads VITE_VT_API_KEY here)
+    ├── aori.config.ts      # SDK config (aoriApiBaseUrl: '/api/aori', rpcOverrides → /api/rpc)
     ├── globals.css
-    └── vite-env.d.ts       # Types for import.meta.env
+    └── vite-env.d.ts       # Vite client types
 ```
 
 ## Limitations of EIP-6963 vs a wallet kit

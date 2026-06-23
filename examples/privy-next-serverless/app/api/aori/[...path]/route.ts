@@ -1,16 +1,18 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
 /**
- * Catch-all proxy for the LayerZero Value Transfer (VT) API.
+ * Catch-all proxy for the Aori API.
  *
  * Why this exists:
  *
  *   The browser-side SDK in this example is configured with
- *   `vtApiBaseUrl: '/api/vt'` instead of a direct API key. Every call the SDK
- *   makes (`POST /quotes`, `POST /submit-signature`, `GET /status/{id}`)
- *   lands here, and this route forwards it to the real LayerZero API with
- *   `x-api-key` injected from a *server-only* env var (`VT_API_KEY`, no
- *   `NEXT_PUBLIC_` prefix). The key is never sent to the browser.
+ *   `aoriApiBaseUrl: '/api/aori'` instead of a direct API key. Every call the
+ *   SDK makes — both the raw `fetch` paths (`POST /quote`, `POST /swap`,
+ *   `GET /data/status/{orderHash}`) and the `@aori/aori-ts` client paths
+ *   (`GET /chains`, `GET /domain`) — lands here, and this route forwards it to
+ *   the real Aori API with `x-api-key` injected from a *server-only* env var
+ *   (`AORI_API_KEY`, no `NEXT_PUBLIC_` prefix). The key is never sent to the
+ *   browser.
  *
  *   To keep this example self-contained the proxy is intentionally minimal:
  *   it forwards method, path, query string, body, and any client headers
@@ -21,7 +23,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const UPSTREAM_BASE = process.env.VT_API_UPSTREAM ?? 'https://transfer.layerzero-api.com/v1';
+const UPSTREAM_BASE = process.env.AORI_API_UPSTREAM ?? 'https://api.aori.io';
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -54,10 +56,10 @@ function pickForwardedHeaders(req: NextRequest): Headers {
 }
 
 async function proxy(req: NextRequest, path: string[]): Promise<Response> {
-  const apiKey = process.env.VT_API_KEY;
+  const apiKey = process.env.AORI_API_KEY;
   if (!apiKey) {
     return NextResponse.json(
-      { error: 'VT_API_KEY is not configured on the server.' },
+      { error: 'AORI_API_KEY is not configured on the server.' },
       { status: 500 },
     );
   }
@@ -83,7 +85,7 @@ async function proxy(req: NextRequest, path: string[]): Promise<Response> {
     upstream = await fetch(buildUpstreamUrl(req, path), init);
   } catch (err) {
     return NextResponse.json(
-      { error: 'Failed to reach LayerZero VT API', detail: err instanceof Error ? err.message : String(err) },
+      { error: 'Failed to reach Aori API', detail: err instanceof Error ? err.message : String(err) },
       { status: 502 },
     );
   }

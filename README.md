@@ -1,8 +1,8 @@
 # @aori/usdm-bridge-sdk
 
-Headless TypeScript SDK for the LayerZero VT (Value Transfer) API that powers the [`@aori/mega-swap-widget`](https://www.npmjs.com/package/@aori/mega-swap-widget). Same quote, sign, submit, and status-tracking flow as the widget — without React, wagmi, or any UI.
+Headless TypeScript SDK for the [Aori](https://aori.io) API that powers the [`@aori/mega-swap-widget`](https://www.npmjs.com/package/@aori/mega-swap-widget). Same quote, sign, submit, and status-tracking flow as the widget — without React, wagmi, or any UI. Built on [`@aori/aori-ts`](https://www.npmjs.com/package/@aori/aori-ts).
 
-Use this when you want to bridge to/from USDM on MegaETH (or any other VT-supported pair) from a backend job, a CLI, a custom UI, or a non-React framework.
+Use this when you want to bridge to/from USDM on MegaETH (or any other Aori-supported pair) from a backend job, a CLI, a custom UI, or a non-React framework.
 
 ## Install
 
@@ -18,6 +18,8 @@ bun add @aori/usdm-bridge-sdk viem
 npm install @aori/usdm-bridge-sdk viem ethers
 ```
 
+`@aori/aori-ts` is a regular dependency and installs automatically.
+
 ## Configure
 
 `UsdmBridgeConfig` mirrors the widget's `aori.config.ts` shape, minus the theme/appearance/wallet-modal fields. The example below binds the **output** side of every pair to USDM on MegaETH (chain `4326`), which is the canonical Aori "USDM bridge" setup.
@@ -26,7 +28,8 @@ npm install @aori/usdm-bridge-sdk viem ethers
 import type { UsdmBridgeConfig } from '@aori/usdm-bridge-sdk';
 
 export const usdmBridgeConfig: UsdmBridgeConfig = {
-  vtApiBaseUrl: '/api/vt',
+  // Absolute base for backend use, or a relative proxy path in the browser.
+  aoriApiBaseUrl: 'https://api.aori.io',
   rpcOverrides: {
     1: '/api/rpc/1',
     10: '/api/rpc/10',
@@ -50,7 +53,6 @@ export const usdmBridgeConfig: UsdmBridgeConfig = {
     screeningUrl: '/api/screening',
   },
   settings: {
-    defaultSlippage: 0.01,
     pollingIntervalMs: 4000,
     statusTimeoutMs: 300_000,
   },
@@ -58,6 +60,8 @@ export const usdmBridgeConfig: UsdmBridgeConfig = {
 ```
 
 `getQuote` rejects any pair whose input or output isn't in the configured `supported*` lists with `UnsupportedPairError` — that's how you keep one side of every quote bound to USDM.
+
+> **Browser vs Node base URL:** `aoriApiBaseUrl` accepts an **absolute** URL (used as-is) or a **relative** path (e.g. `/api/aori`). Relative paths are resolved against `window.location.origin` in the browser; in Node there's no origin to resolve against, so backend callers **must** pass an absolute URL (`https://api.aori.io` or an absolute proxy URL).
 
 ## One-shot bridge (recommended)
 
@@ -79,11 +83,11 @@ const result = await sdk.bridge({
   onSuccess: async (r) => {
     await fetch('/api/credit-user', {
       method: 'POST',
-      body: JSON.stringify({ userId, dstTxHash: r.dstTxHash, amount: r.quote.dstAmount }),
+      body: JSON.stringify({ userId, dstTxHash: r.dstTxHash, amount: r.quote.outputAmount }),
     });
   },
   onFailure: (r) => sentry.captureMessage('bridge failed', { extra: r }),
-  onSettled: (r) => analytics.track('bridge_settled', { outcome: r.outcome, quoteId: r.quoteId }),
+  onSettled: (r) => analytics.track('bridge_settled', { outcome: r.outcome, orderHash: r.orderHash }),
 });
 
 if (result.outcome === 'success') {
@@ -93,7 +97,7 @@ if (result.outcome === 'success') {
 }
 ```
 
-`bridge()` resolves regardless of outcome — `result.outcome` is `'success'` for `SUCCEEDED`/`COMPLETED` and `'failure'` for `FAILED`/`CANCELLED`. The promise only **rejects** for actual errors: network failures, user-rejected signing, abort, or anything thrown from your hooks. If a hook throws, `bridge()` propagates the error so you can fail-fast on, say, a downstream API rejecting the credit.
+`bridge()` resolves regardless of outcome — `result.outcome` is `'success'` for `COMPLETED`/`SUCCEEDED` and `'failure'` for `FAILED`/`CANCELLED`. The promise only **rejects** for actual errors: network failures, user-rejected signing, abort, or anything thrown from your hooks. If a hook throws, `bridge()` propagates the error so you can fail-fast on, say, a downstream API rejecting the credit.
 
 Cancel a bridge in flight with an `AbortSignal`:
 
@@ -134,9 +138,9 @@ const quote = await sdk.getQuote({
   srcWalletAddress: '0xYourAddress',
 });
 
-console.log(`Quote ${quote.id}: ${quote.srcAmount} -> ${quote.dstAmount}`);
+console.log(`Order ${quote.orderHash}: ${quote.inputAmount} -> ${quote.outputAmount}`);
 
-// 2. Execute (chain-switch + approval + deposit + sign + submit)
+// 2. Execute (chain-switch + approval + deposit, or chain-switch + sign + submit)
 const result = await sdk.executeSwap({
   quote,
   walletClient,
@@ -144,27 +148,26 @@ const result = await sdk.executeSwap({
   onTxHash: (hash, kind) => console.log(`${kind} tx: ${hash}`),
 });
 
-console.log(`Submitted ${result.quoteId}, tx hashes:`, result.txHashes);
+console.log(`Submitted ${result.orderHash}, tx hashes:`, result.txHashes);
 
 // 3. Track status to terminal state
-const finalStatus = await sdk.pollStatus(result.quoteId, {
-  txHash: result.txHashes[result.txHashes.length - 1],
+const finalStatus = await sdk.pollStatus(result.orderHash, {
   onStatusChange: (s) => console.log('status:', s.status),
 });
 
-console.log('done:', finalStatus.status, finalStatus.dstTxHash);
+console.log('done:', finalStatus.status, finalStatus.txHash);
 ```
 
 ### What `executeSwap` does
 
-For each step in `quote.userSteps`:
+Aori returns a plain `QuoteResponse`; the SDK branches on whether it's a native or ERC20 swap (a native quote has no `signingHash`):
 
-| Step type   | Action                                                                                                                                                                                    |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TRANSACTION | Chain-switches the wallet, decodes calldata. If `approve(...)` it does the allowance/USDT-style reset/`maxUint256` dance and waits for receipt. Otherwise it sends as the native deposit. |
-| SIGNATURE   | Chain-switches if needed, signs EIP-712 typed data with the wallet, then `POST /submit-signature` to the relayer.                                                                         |
+| Quote kind          | Action                                                                                                                                                                                  |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native (no `signingHash`) | Chain-switches the wallet, then executes the deposit on-chain via `@aori/aori-ts` (`POST /swap` for the calldata + sends the deposit tx). No approval needed.                          |
+| ERC20 (`signingHash`)     | Chain-switches, reads the ERC20 allowance for the Aori settlement contract, does the allowance/USDT-style reset/`maxUint256` dance if needed, signs the EIP-712 order, then `POST /swap`. |
 
-After all steps complete you get back `{ quoteId, signature?, txHashes, isNativeDeposit, depositChainBlockTimeMs }`. If `isNativeDeposit`, wait `2 * depositChainBlockTimeMs` before the first `pollStatus` call (the widget does the same).
+After execution you get back `{ orderHash, signature?, txHashes, isNativeDeposit, depositChainBlockTimeMs }`. If `isNativeDeposit`, wait `2 * depositChainBlockTimeMs` before the first `pollStatus` call (the widget does the same). The Aori contract address used as the approval spender is resolved at runtime from `aori.getChain(...)`.
 
 ## Using ethers v6 as an integrator-side adapter
 
@@ -199,12 +202,10 @@ This means:
 |                                                          | Reality                                                                                                                                                                                                                                                                                                            |
 | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Can my application code be 100% ethers, no viem imports? | ✅ Yes. That's the whole point of the adapter.                                                                                                                                                                                                                                                                      |
-| Does using the adapter remove viem from my bundle?       | ❌ No. The SDK's swap pipeline (`executeSwap`, allowance reads, receipt waits, EIP-712 typed-data canonicalization, ABI codec, the Chainalysis sanctions read) is all viem-based internally, and the adapter itself constructs a viem `WalletClient`. Bundle size is roughly the same as the viem-flavored example. |
+| Does using the adapter remove viem from my bundle?       | ❌ No. The SDK's swap pipeline (`executeSwap`, allowance reads, receipt waits, EIP-712 signing via `@aori/aori-ts`, the Chainalysis sanctions read) is all viem-based internally, and the adapter itself constructs a viem `WalletClient`. Bundle size is roughly the same as the viem-flavored example. |
 | Is `ethers` a hard runtime dependency?                   | ❌ Optional peer. Don't install it (and don't import from `/ethers`) and the SDK works fine.                                                                                                                                                                                                                        |
 | Is `viem` a hard runtime dependency?                     | ✅ Always. It's the SDK's runtime regardless of which adapter you use.                                                                                                                                                                                                                                              |
 | What changes between viem and ethers integration?        | Only the wallet-construction code in your application. The `sdk.bridge({ quote, walletClient, ... })` call site is byte-for-byte identical.                                                                                                                                                                        |
-
-If you want a truly lib-agnostic core (genuinely no viem in the bundle when using ethers, hard peer-dep guarantees per adapter, separate npm packages), that's a larger architectural change — open an issue to discuss.
 
 ## Status tracking only
 
@@ -213,35 +214,52 @@ If you've already submitted via your own pipeline and just want polling:
 ```ts
 import { UsdmBridgeSdk } from '@aori/usdm-bridge-sdk';
 
-const sdk = new UsdmBridgeSdk({ vtApiBaseUrl: '/api/vt' });
+const sdk = new UsdmBridgeSdk({ aoriApiBaseUrl: 'https://api.aori.io' });
 
-const status = await sdk.pollStatus(quoteId, {
-  txHash,
+const status = await sdk.pollStatus(orderHash, {
   interval: 4000,
   timeout: 300_000,
   onStatusChange: (s) => console.log(s.status),
-  onSuccess: (s) => console.log('settled:', s.dstTxHash),
+  onSuccess: (s) => console.log('settled:', s.txHash),
   onFailure: (s) => console.warn('did not settle:', s.status),
   onSettled: (s) => console.log('terminal:', s.status),
   // onComplete: (s) => …  ← legacy alias of onSettled, fires for any terminal state
 });
 ```
 
-Terminal statuses: `SUCCEEDED`, `COMPLETED` (success), `FAILED`, `CANCELLED` (failure). The semantic hooks (`onSuccess` / `onFailure` / `onSettled`) are awaited before `pollStatus` resolves; throws inside them reject the promise. Helpers `isSuccessStatus`, `isFailureStatus`, and `isTerminalStatus` are exported if you want to classify a status string yourself.
+Terminal statuses: `COMPLETED`, `SUCCEEDED` (success), `FAILED`, `CANCELLED` (failure). The semantic hooks (`onSuccess` / `onFailure` / `onSettled`) are awaited before `pollStatus` resolves; throws inside them reject the promise. Helpers `isSuccessStatus`, `isFailureStatus`, and `isTerminalStatus` are exported if you want to classify a status string yourself.
 
 ## Server-side proxying
 
-In production, keep your VT API key and any private RPC URLs off the client.
+In production, keep your Aori API key and any private RPC URLs off the client.
 
-### API proxy (`vtApiBaseUrl`)
+### API proxy (`aoriApiBaseUrl`)
 
-Point `vtApiBaseUrl` at your own backend route. The SDK sends every quote/submit/status request there instead of directly to LayerZero.
+Point `aoriApiBaseUrl` at your own backend route. The SDK sends every quote/swap/status request there instead of directly to Aori.
 
 ```ts
-new UsdmBridgeSdk({ vtApiBaseUrl: '/api/vt' /* no apiKey needed */ });
+new UsdmBridgeSdk({ aoriApiBaseUrl: '/api/aori' /* no apiKey needed */ });
 ```
 
-Your backend forwards to `https://transfer.layerzero-api.com/v1` with the real `x-api-key` injected from env vars.
+Your backend forwards to `https://api.aori.io` with the real `x-api-key` injected from env vars (e.g. `AORI_API_KEY`). A minimal catch-all proxy:
+
+```ts
+// pages/api/aori/[...path].ts (Next.js)
+const AORI_UPSTREAM = 'https://api.aori.io';
+
+export default async function handler(req, res) {
+  const segments = Array.isArray(req.query.path) ? req.query.path.join('/') : req.query.path ?? '';
+  const queryString = new URL(req.url, `http://${req.headers.host}`).search;
+  const upstream = await fetch(`${AORI_UPSTREAM}/${segments}${queryString}`, {
+    method: req.method,
+    headers: { 'Content-Type': 'application/json', 'x-api-key': process.env.AORI_API_KEY },
+    body: req.method !== 'GET' && req.method !== 'HEAD' ? JSON.stringify(req.body) : undefined,
+  });
+  res.status(upstream.status).send(await upstream.text());
+}
+```
+
+Remember that a relative `aoriApiBaseUrl` only works in the browser — backend callers must pass an absolute proxy URL.
 
 ### RPC proxy (`rpcOverrides`)
 
@@ -266,29 +284,38 @@ When you want full control over the orchestration (e.g. interleaving custom UI b
 import {
   requestQuote,
   ChainSwitch,
-  handleApprovalStep,
-  sendTransactionStep,
+  ensureAllowance,
   signAndSubmit,
+  submitSwap,
   pollOrderStatus,
   SdkEnvironment,
 } from '@aori/usdm-bridge-sdk';
+import { isNativeSwap } from '@aori/aori-ts';
 
-const env = new SdkEnvironment({ vtApiBaseUrl: '/api/vt' });
+const env = new SdkEnvironment({ aoriApiBaseUrl: 'https://api.aori.io' });
 const quote = await requestQuote({ /* ... */ }, { env });
 
-for (const step of quote.userSteps) {
-  if (step.type === 'TRANSACTION') {
-    await ChainSwitch(walletClient, /* chainId */);
-    const wasApproval = await handleApprovalStep({ step, walletClient, ownerAddress, quote, env });
-    if (!wasApproval) {
-      await sendTransactionStep({ step, walletClient, userAddress: ownerAddress, fallbackChainKey: quote.srcChainKey });
-    }
-  } else {
-    await signAndSubmit({ quote, signatureStep: step, userAddress: ownerAddress, walletClient, env });
-  }
+await ChainSwitch(walletClient, /* srcChainId */);
+
+if (isNativeSwap(quote)) {
+  // Native: execute the deposit via the SDK's executeSwap (handles POST /swap + tx).
+  // (Or use @aori/aori-ts's executeSwap directly with your own TxExecutor.)
+} else {
+  const aori = await env.getAoriClient();
+  const spender = aori.getChain(quote.inputChain)?.address;
+  await ensureAllowance({
+    walletClient,
+    ownerAddress,
+    tokenAddress: quote.inputToken,
+    spenderAddress: spender,
+    chainId: /* srcChainId */,
+    amount: BigInt(quote.inputAmount),
+    env,
+  });
+  await signAndSubmit({ quote, userAddress: ownerAddress, walletClient, env });
 }
 
-await pollOrderStatus(quote.id, env, { onStatusChange: (s) => console.log(s.status) });
+await pollOrderStatus(quote.orderHash, env, { onStatusChange: (s) => console.log(s.status) });
 ```
 
 ## Supported chains

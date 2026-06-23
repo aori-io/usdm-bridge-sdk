@@ -9,7 +9,7 @@ The same demo as [`react-6963`](../react-6963/README.md), but the integrator-sid
 
 This is the **shortest possible path** from a fresh React app to a working bridge if your codebase is already on ethers and you don't want to bring viem into your call site.
 
-> **Use this only for local development or personal demos.** This example reads `VITE_VT_API_KEY` from the env, which Vite inlines into the client bundle at build time and is visible to anyone who loads the page. For production, use the [`privy-next-serverless`](../privy-next-serverless/README.md) example, which keeps the key on a Next.js server route. (Yes, the same caveat as the viem flavor.)
+> **Secrets stay server-side.** The Aori API key and RPC URLs live in non-`VITE_` env vars and are injected by a small proxy plugin running in Vite's dev/preview server (`vite.config.ts` + `dev-proxy.ts`) — nothing secret is inlined into the client bundle. The browser only ever talks to `/api/aori` and `/api/rpc/{chainId}`. **Caveat:** that proxy only exists while Vite's Node server is running (`npm run dev` / `npm run preview`). A static-only `vite build` deploy has no server, so for production you'd host those two routes on your platform's functions — or use the [`privy-next-serverless`](../privy-next-serverless/README.md) example, which deploys them natively. (Same setup as the viem flavor.)
 
 [eip-6963]: https://eips.ethereum.org/EIPS/eip-6963
 
@@ -75,15 +75,20 @@ Compare `src/App.tsx` and `src/useEip6963.ts` between the two folders to see exa
 
    The `npm run build` step is **required** — it produces `dist/ethers.js` and `dist/ethers.cjs`, which is what `@aori/usdm-bridge-sdk/ethers` resolves to. Without it the import fails at runtime.
 
-2. Get a LayerZero VT API key from the LayerZero team.
+2. Get an Aori API key from the Aori team.
 
-3. Configure env:
+3. Configure env (all server-only — no `VITE_` prefix):
 
    ```bash
    cp .env.example .env
    # edit .env and set:
-   #   VITE_VT_API_KEY=...
+   #   AORI_API_KEY=...
+   #   ETHEREUM_RPC_URL=... (and any other chains you bridge from/to)
    ```
+
+   These are read by the Vite dev/preview proxy (`vite.config.ts` +
+   `dev-proxy.ts`) and never reach the client bundle. The browser talks only to
+   `/api/aori` and `/api/rpc/{chainId}`.
 
 4. Install + run:
 
@@ -133,7 +138,8 @@ Without it, ethers locks the provider to the network it sees on first connect an
 ```
 examples/react-6963-ethers/
 ├── index.html              # Vite entry HTML, mounts #root
-├── vite.config.ts          # Vite config (port 3000, excludes SDK from prebundling)
+├── vite.config.ts          # Vite config (port 3000, registers the proxy plugin, excludes SDK from prebundling)
+├── dev-proxy.ts            # Vite plugin: /api/aori + /api/rpc proxy (injects key/RPC server-side)
 ├── tsconfig.json
 ├── package.json            # No wallet-kit deps. Only react, react-dom, ethers, the SDK
 ├── .env.example
@@ -141,10 +147,14 @@ examples/react-6963-ethers/
     ├── main.tsx            # React entry: createRoot + <App/>  (no <Providers>!)
     ├── App.tsx             # The whole demo UI + wallet picker + ethers signer wiring
     ├── useEip6963.ts       # ~80 LOC EIP-6963 React hook (no viem import)
-    ├── aori.config.ts      # SDK config (reads VITE_VT_API_KEY here)
+    ├── aori.config.ts      # SDK config (aoriApiBaseUrl: '/api/aori', rpcOverrides → /api/rpc)
     ├── globals.css
-    └── vite-env.d.ts       # Types for import.meta.env
+    └── vite-env.d.ts       # Vite client types
 ```
+
+## Server-side proxying (how secrets stay off the client)
+
+Identical to the viem flavor: `vite.config.ts` registers `dev-proxy.ts`, a Vite plugin that adds two routes to Vite's Node dev/preview server — `/api/aori/*` (forwards to `https://api.aori.io` with `x-api-key` from the server-only `AORI_API_KEY`) and `/api/rpc/{chainId}` (forwards JSON-RPC to that chain's server-only `*_RPC_URL`). `src/aori.config.ts` points `aoriApiBaseUrl` and `rpcOverrides` at those routes, and since none of the env vars use the `VITE_` prefix, nothing secret is inlined into the bundle. For a static production deploy, move those two routes to your platform's functions (or use `privy-next-serverless`).
 
 ## Limitations of EIP-6963 vs a wallet kit
 
